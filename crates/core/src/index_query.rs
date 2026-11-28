@@ -841,6 +841,9 @@ mod tests {
 
     #[test]
     fn size_and_date_forms() {
+        if !crate::format::isolated_locale_test() {
+            return;
+        }
         let size = |v| Query::parse(&format!("size:{v}"), tw()).size;
         assert_eq!(size("1.5kb"), Some((1536, 1536)));
         assert_eq!(size("<1kb"), Some((0, 1023)));
@@ -931,6 +934,9 @@ mod tests {
 
     #[test]
     fn chips_read_and_write_the_text() {
+        if !crate::format::isolated_locale_test() {
+            return;
+        }
         // Writing replaces the facet's term in place and keeps everything else.
         let input = "report dm:7d size:<1kb";
         assert_eq!(

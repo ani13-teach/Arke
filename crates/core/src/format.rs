@@ -294,6 +294,31 @@ fn known_type(ext: &str) -> Option<&'static str> {
     })
 }
 
+/// Runs a locale/cache-mutating test in a fresh process. Only the child runs the body:
+/// the global locale, type-name cache and OnceLock-owned worker otherwise outlive each test.
+#[cfg(test)]
+pub(crate) fn isolated_locale_test() -> bool {
+    const MARKER: &str = "ARKE_CORE_LOCALE_TEST";
+    let caller = std::thread::current();
+    let name = caller.name().expect("unit test thread has a name");
+    if std::env::var_os(MARKER).as_deref() == Some(std::ffi::OsStr::new(name)) {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("unit test executable"))
+        .args(["--exact", name, "--nocapture"])
+        .env(MARKER, name)
+        .output()
+        .expect("start isolated type-name test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed;"),
+        "isolated test {name}: {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,6 +331,9 @@ mod tests {
     /// when a text is next asked for.
     #[test]
     fn language_switch_moves_the_names_version() {
+        if !crate::format::isolated_locale_test() {
+            return;
+        }
         rust_i18n::set_locale("en");
         language_changed();
         let before = type_names_version();
@@ -338,6 +366,9 @@ mod tests {
     /// Built-in names win; others show Windows' name once known, else the built-in "XYZ File".
     #[test]
     fn type_label_decides_between_table_windows_and_fallback() {
+        if !crate::format::isolated_locale_test() {
+            return;
+        }
         rust_i18n::set_locale("en");
         assert_eq!(type_label(&file("a.dwg")), "DWG File");
         set_type_name("dwg", Some("AutoCAD Drawing"));
@@ -357,6 +388,9 @@ mod tests {
     /// Windows' name wins for the built-in table only when the UI language is Windows' language.
     #[test]
     fn windows_names_replace_built_in_ones_only_in_its_language() {
+        if !crate::format::isolated_locale_test() {
+            return;
+        }
         rust_i18n::set_locale("en");
         language_changed();
         set_type_name("iso", Some("Disc Image File"));
@@ -408,6 +442,9 @@ mod tests {
     /// until the answer arrives.
     #[test]
     fn names_are_looked_up_off_the_calling_thread() {
+        if !crate::format::isolated_locale_test() {
+            return;
+        }
         rust_i18n::set_locale("en");
         let caller = std::thread::current().id();
         let (asked_tx, asked_rx) = flume::unbounded::<(String, bool)>();

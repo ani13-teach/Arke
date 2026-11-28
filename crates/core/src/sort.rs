@@ -1175,6 +1175,9 @@ mod tests {
     /// name.
     #[test]
     fn type_sorts_by_the_shown_type_text() {
+        if !crate::format::isolated_locale_test() {
+            return;
+        }
         rust_i18n::set_locale("en");
         let f = |name: &str| Entry::new(name, EntryKind::File, 1, None, 0);
         let mut v = vec![
@@ -1208,6 +1211,9 @@ mod tests {
     /// A sort takes the type texts once: names arriving meanwhile don't change its answers.
     #[test]
     fn type_texts_are_frozen_per_sort() {
+        if !crate::format::isolated_locale_test() {
+            return;
+        }
         rust_i18n::set_locale("en");
         let f = |name: &str| Entry::new(name, EntryKind::File, 1, None, 0);
         let v = vec![f("b.bak"), f("a.dwg")];
@@ -1223,6 +1229,9 @@ mod tests {
     /// panics or scrambles), and once the names are in, the order follows them.
     #[test]
     fn sorting_while_type_names_arrive_is_a_total_order() {
+        if !crate::format::isolated_locale_test() {
+            return;
+        }
         rust_i18n::set_locale("en");
         crate::format::start_type_names(|ext| Some(format!("Kind {ext}")), || {});
         let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
@@ -1269,6 +1278,9 @@ mod tests {
     /// it ("AutoCAD Drawing" before "BAK File"); until then the built-in "DWG File" is used.
     #[test]
     fn type_sort_follows_system_type_names() {
+        if !crate::format::isolated_locale_test() {
+            return;
+        }
         rust_i18n::set_locale("en");
         let f = |name: &str| Entry::new(name, EntryKind::File, 1, None, 0);
         let mut v = vec![f("b.bak"), f("a.dwg")];
@@ -1287,6 +1299,9 @@ mod tests {
     /// The type texts are cached per extension, but a language change gives new ones.
     #[test]
     fn type_order_follows_the_language() {
+        if !crate::format::isolated_locale_test() {
+            return;
+        }
         let f = |name: &str| Entry::new(name, EntryKind::File, 1, None, 0);
         let mut v = vec![f("a.zzz"), f("b.txt")];
         let spec = SortSpec::by(SortColumn::Type, true, false);
@@ -1305,6 +1320,9 @@ mod tests {
     /// Latin text first.
     #[test]
     fn type_order_is_file_explorers() {
+        if !crate::format::isolated_locale_test() {
+            return;
+        }
         if !crate::collate::available() {
             return;
         }
