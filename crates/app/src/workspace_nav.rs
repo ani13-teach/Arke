@@ -190,6 +190,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if back && self.recent_open() {
+            self.close_recent(window, cx);
+            return;
+        }
         if back && self.back_closes_home(window, cx) {
             return;
         }

@@ -8041,6 +8041,145 @@ fn home_lists_the_ten_most_recent_files(cx: &mut TestAppContext) {
     assert_eq!(listed[9], PathBuf::from(r"C:\docs\file9.txt"));
 }
 
+/// The dedicated page loads up to 100 records independently of Home, and filters paths.
+#[gpui::test]
+fn recent_page_expands_the_windows_list_and_keeps_home_independent(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\t", vec![file("a.txt", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    let now = SystemTime::now();
+    *shell.recent.lock() = (0..120)
+        .map(|i| crate::home::RecentFile {
+            path: PathBuf::from(format!(r"C:\docs\file{i}.txt")),
+            used: now - Duration::from_secs(60 * i),
+        })
+        .collect();
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\t");
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_home_for_test(false, window, cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.run_until_parked();
+        if ws
+            .update(cx, |ws, cx| ws.home_recent_for_test(cx))
+            .is_some()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Home did not load");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_recent_for_test(true, window, cx);
+    });
+    loop {
+        cx.run_until_parked();
+        if let Some(files) = ws.update(cx, |ws, cx| ws.recent_files_for_test(cx)) {
+            assert_eq!(files.len(), crate::home::recent::RECENT_LIMIT);
+            assert_eq!(files[0], PathBuf::from(r"C:\docs\file0.txt"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "Recent files did not load");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        *shell.recent_limit.lock(),
+        Some(crate::home::recent::RECENT_LIMIT)
+    );
+    ws.update(cx, |ws, cx| {
+        assert_eq!(ws.home_recent_for_test(cx).unwrap().len(), 10);
+        ws.recent_search_for_test("FILE99", cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        ws.update(cx, |ws, cx| ws.recent_filtered_for_test(cx))
+            .unwrap(),
+        vec![PathBuf::from(r"C:\docs\file99.txt")]
+    );
+    ws.update(cx, |ws, cx| ws.recent_search_for_test("missing", cx));
+    cx.run_until_parked();
+    assert!(
+        ws.update(cx, |ws, cx| ws.recent_filtered_for_test(cx))
+            .unwrap()
+            .is_empty()
+    );
+    cx.simulate_keystrokes("ctrl-l");
+    cx.run_until_parked();
+    assert_eq!(ws.update(cx, |ws, _| ws.shown_page_for_test()), None);
+}
+
+#[gpui::test]
+fn recent_page_respects_windows_privacy_and_does_not_read_disabled_history(
+    cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\t", 1);
+    let shell = Arc::new(FakeShell::default());
+    shell.recent_off.store(true, Ordering::Relaxed);
+    shell.recent.lock().push(crate::home::RecentFile {
+        path: PathBuf::from(r"C:\docs\private.txt"),
+        used: SystemTime::now(),
+    });
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\t");
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_recent_for_test(false, window, cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.run_until_parked();
+        if let Some(files) = ws.update(cx, |ws, cx| ws.recent_files_for_test(cx)) {
+            assert!(files.is_empty());
+            break;
+        }
+        assert!(Instant::now() < deadline, "Recent files did not load");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(*shell.recent_limit.lock(), None);
+}
+
+#[gpui::test]
+fn recent_page_sorts_and_deduplicates_windows_paths(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\t", 1);
+    let shell = Arc::new(FakeShell::default());
+    let now = SystemTime::now();
+    *shell.recent.lock() = vec![
+        crate::home::RecentFile {
+            path: PathBuf::from(r"C:\docs\old.txt"),
+            used: now - Duration::from_secs(120),
+        },
+        crate::home::RecentFile {
+            path: PathBuf::from(r"C:\docs\report.docx"),
+            used: now,
+        },
+        crate::home::RecentFile {
+            path: PathBuf::from(r"c:\DOCS\REPORT.docx"),
+            used: now - Duration::from_secs(60),
+        },
+    ];
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\t");
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_recent_for_test(false, window, cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.run_until_parked();
+        if let Some(files) = ws.update(cx, |ws, cx| ws.recent_files_for_test(cx)) {
+            assert_eq!(
+                files,
+                [
+                    PathBuf::from(r"C:\docs\report.docx"),
+                    PathBuf::from(r"C:\docs\old.txt")
+                ]
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "Recent files did not load");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// #313: in a narrow window the column chips of Settings › Sorting and view wrap onto more
 /// lines; the card's title keeps a third of the row instead of being squeezed to a letter a line.
 #[gpui::test]
@@ -8708,9 +8847,9 @@ fn remote_shell_passes_local_calls_through_and_keeps_servers_out() {
 }
 
 /// A full path to a file typed or pasted in the path bar (with the quotes "Copy as path" adds)
-/// opens the file with its default app and shows its folder with it selected, like Explorer.
+/// shows its folder with it selected, without launching the default application.
 #[gpui::test]
-fn path_bar_file_path_opens_file_and_selects_it(cx: &mut TestAppContext) {
+fn path_bar_file_path_selects_it_without_opening(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_many(r"C:\home", 1);
     let name = "Quarterly Review — 11月專案.docx";
@@ -8735,8 +8874,10 @@ fn path_bar_file_path_opens_file_and_selects_it(cx: &mut TestAppContext) {
     wait_until(cx, &view, "the file selected", |v| {
         selected_name(v).as_deref() == Some(name)
     });
-    wait_shell("file opened", || !shell.opened.lock().is_empty());
-    assert_eq!(*shell.opened.lock(), [target]);
+    assert!(
+        shell.opened.lock().is_empty(),
+        "address entry only reveals the file"
+    );
     view.update(cx, |v, _| {
         assert!(v.error.is_none() && v.failed.is_none(), "not an error");
         assert!(
@@ -8745,6 +8886,58 @@ fn path_bar_file_path_opens_file_and_selects_it(cx: &mut TestAppContext) {
         );
         assert_eq!(v.history.back_target(), Some(Path::new(r"C:\home")));
     });
+}
+
+/// The visible Go control and Enter use the same path-navigation flow.
+#[gpui::test]
+fn the_address_go_button_opens_shared_folders_and_reports_missing_paths(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\start", 1);
+    fs.insert_many(r"\\nas\team\project files", 2);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\start");
+    wait_until(cx, &view, "start", loaded(r"C:\start"));
+    cx.dispatch_action(FocusPathBar);
+    cx.simulate_input("file://nas/team/project%20files");
+    cx.run_until_parked();
+    let go = cx
+        .debug_bounds("path-go")
+        .expect("Go is visible during address editing");
+    cx.simulate_click(go.center(), gpui::Modifiers::none());
+    wait_until(
+        cx,
+        &view,
+        "shared folder",
+        loaded(r"\\nas\team\project files"),
+    );
+    assert!(shell.opened.lock().is_empty());
+    cx.dispatch_action(FocusPathBar);
+    cx.simulate_input(r"C:\does-not-exist");
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &view, "navigation error", |view| view.error.is_some());
+    assert_eq!(
+        view.update(cx, |view, _| view.current_path().map(Path::to_path_buf)),
+        Some(PathBuf::from(r"\\nas\team\project files"))
+    );
+}
+
+#[gpui::test]
+fn a_relative_file_name_in_the_address_is_selected_without_running_a_command(
+    cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\docs", vec![file("report.docx", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\docs");
+    wait_until(cx, &view, "docs", loaded(r"C:\docs"));
+    cx.dispatch_action(FocusPathBar);
+    cx.simulate_input("report.docx");
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &view, "selected file", |view| {
+        selected_name(view).as_deref() == Some("report.docx")
+    });
+    assert!(shell.opened.lock().is_empty());
+    assert!(shell.ran.lock().is_empty());
 }
 
 /// Test probe: every `\\` path is on the network and the server offers these shares.

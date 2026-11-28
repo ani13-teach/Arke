@@ -1,6 +1,5 @@
-//! The title row and the pane rows: the search box sits centered in the window's title row and
-//! searches the active pane (each pane keeps its own query); every pane's first row holds Up, its
-//! path bar, its filter chip, the item count or selection actions, and the view buttons.
+//! Address and search share a navigation row below the window title. Each pane keeps its own
+//! query; file actions and view controls remain in a separate row.
 
 use std::sync::Arc;
 
@@ -81,24 +80,22 @@ const LONG_QUERY: &str = "quarterly budget review summary for the acme corporati
      with every attachment, draft and note from this year, and then some more words";
 
 #[gpui::test]
-fn the_search_box_sits_centered_in_the_title_row(cx: &mut TestAppContext) {
+fn the_search_box_sits_beside_the_address_bar(cx: &mut TestAppContext) {
     let (_ws, _view, cx) = open_deep(cx, 1600.);
     let title = bounds(cx, "title-row");
     let search = bounds(cx, "filter-box");
-    assert!(
-        near(search.center().x, title.center().x, 2.),
-        "{search:?} centered in {title:?}"
-    );
-    let share = search.size.width / title.size.width;
-    assert!((0.4..=0.5).contains(&share), "rests at {share} of the row");
-    // The pane's own row, below: Up, the path bar, then the view buttons.
-    let row = bounds(cx, "pane-row");
+    let navigation = bounds(cx, "navigation-row");
+    let actions = bounds(cx, "pane-row");
     let path = bounds(cx, "path-bar");
-    assert!(row.top() >= title.bottom());
-    assert!(path.top() >= row.top() && path.bottom() <= row.bottom());
+    assert!(navigation.top() >= title.bottom());
+    assert!(path.top() >= navigation.top() && path.bottom() <= navigation.bottom());
+    assert!(search.top() >= navigation.top() && search.bottom() <= navigation.bottom());
+    assert!(path.right() <= search.left());
+    assert!(search.right() <= navigation.right());
+    assert!(actions.top() >= navigation.bottom());
     assert!(
         path.size.width > px(600.),
-        "the path bar fills the pane row"
+        "the address retains the larger share"
     );
 }
 
@@ -111,14 +108,12 @@ fn long_text_grows_the_search_box_but_never_over_the_buttons(cx: &mut TestAppCon
     settle(cx);
     assert!(view.update(cx, |v, _| v.query.len()) > 200);
     let search = bounds(cx, "filter-box");
-    let title = bounds(cx, "title-row");
-    let caption = bounds(cx, "caption-lead");
-    assert!(search.size.width > rest.size.width + px(100.), "{search:?}");
-    assert!(search.left() >= title.left());
-    assert!(
-        search.right() <= caption.left() + px(0.5),
-        "{search:?} {caption:?}"
-    );
+    let navigation = bounds(cx, "navigation-row");
+    let path = bounds(cx, "path-bar");
+    assert!(search.size.width > rest.size.width, "{search:?}");
+    assert!(path.size.width >= px(150.));
+    assert!(search.left() >= path.right());
+    assert!(search.right() <= navigation.right() + px(0.5));
     // Not in use: back to its resting width.
     view.update_in(cx, Explorer::cancel_path_edit);
     settle(cx);
@@ -136,7 +131,12 @@ fn splitting_the_tab_does_not_move_the_title_row(cx: &mut TestAppContext) {
     let search = bounds(cx, "filter-box");
     split(&ws, &left, cx);
     assert_eq!(bounds(cx, "title-row"), title);
-    assert_eq!(bounds(cx, "filter-box"), search);
+    let navigation = bounds(cx, "navigation-row");
+    let path = bounds(cx, "path-bar");
+    let split_search = bounds(cx, "filter-box");
+    assert!(split_search.size.width <= search.size.width);
+    assert!(path.right() <= split_search.left());
+    assert!(split_search.right() <= navigation.right());
 }
 
 /// Each pane keeps its own query; the search box shows the active pane's. A filtered pane shows
@@ -212,8 +212,12 @@ fn a_click_in_the_preview_pane_leaves_the_search_box(cx: &mut TestAppContext) {
     cx.dispatch_action(FocusFilter);
     settle(cx);
     assert!(searching(cx, &view));
-    let preview = bounds(cx, "preview-pane").center();
-    press(cx, preview);
+    let preview = bounds(cx, "preview-pane");
+    // The search panel now opens beside the address bar and can cover the preview's middle.
+    press(
+        cx,
+        point(preview.center().x, preview.bottom() - theme::s_24()),
+    );
     assert!(!searching(cx, &view));
 }
 
@@ -337,9 +341,11 @@ fn a_narrow_window_keeps_everything_in_reach(cx: &mut TestAppContext) {
     let title = bounds(cx, "title-row");
     let search = bounds(cx, "filter-box");
     let caption = bounds(cx, "caption-lead");
-    assert!(search.size.width >= px(200.), "{search:?}");
-    assert!(search.left() >= title.left() && search.right() <= caption.left() + px(0.5));
+    let navigation = bounds(cx, "navigation-row");
+    assert!(search.size.width >= px(150.), "{search:?}");
+    assert!(search.left() >= navigation.left() && search.right() <= navigation.right() + px(0.5));
     assert!(caption.right() + theme::h_ctl() * 3. <= px(800.));
+    assert!(navigation.top() >= title.bottom());
     assert!(bounds(cx, "path-bar").size.width >= px(150.));
 }
 
@@ -359,7 +365,7 @@ fn the_selection_actions_share_the_pane_row(cx: &mut TestAppContext) {
     assert!(actions.top() >= row.top() && actions.bottom() <= row.bottom());
     // At this width the buttons used to squeeze the path bar down to its 160 px minimum (#388).
     assert!(bounds(cx, "path-bar").size.width >= path_keep() - px(0.5));
-    assert!(bounds(cx, "path-bar").right() <= actions.left());
+    assert!(bounds(cx, "path-bar").bottom() <= actions.top());
 }
 
 /// Narrowest the selection's buttons let the path bar get before they fold into "⋯": the width
@@ -384,7 +390,11 @@ fn the_selection_never_squeezes_the_path_bar(cx: &mut TestAppContext) {
             let actions = bounds(cx, "selection-actions");
             let folded = cx.debug_bounds("sel-more").is_some();
             let at = format!("{at}, folded {folded}: {path:?} {actions:?}");
-            assert!(path.right() <= actions.left() + px(0.5), "{at}");
+            assert!(path.bottom() <= actions.top() + px(0.5), "{at}");
+            assert!(
+                near(path.size.width, before, 1.),
+                "selection keeps the address width: {at}"
+            );
             if folded {
                 assert!(
                     path.size.width + actions.size.width + theme::s_4() >= before - px(0.5),

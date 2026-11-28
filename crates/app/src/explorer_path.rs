@@ -878,7 +878,17 @@ impl Explorer {
                 .bg(theme::paper())
                 .border_1()
                 .border_color(theme::signal_line())
+                .gap(theme::s_8())
                 .child(div().flex_1().min_w_0().child(self.path_input.clone()))
+                .child(div().id("path-go").debug_selector(|| "path-go".to_owned())
+                    .a11y_button(t!("path.go")).h(theme::h_ctl_sm()).px(theme::s_8())
+                    .flex().flex_none().items_center().gap(theme::s_4())
+                    .rounded(theme::r_4()).bg(theme::signal()).text_color(theme::on_signal())
+                    .text_size(theme::fs_12()).cursor_pointer()
+                    .child(t!("path.go").into_owned())
+                    .child(svg().path(Icon::ArrowRight.path()).size(theme::icon_sm()))
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _: &MouseDownEvent, window, _| { window.prevent_default(); }))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.confirm_path(window, cx))))
                 .into_any_element();
         }
         let crumbs = self.crumb_elements(compact, window, cx);

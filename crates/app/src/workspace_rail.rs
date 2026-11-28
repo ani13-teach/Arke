@@ -325,6 +325,11 @@ impl Workspace {
             // Back and forward, which the full sidebar has in its title row.
             .child(self.rail_nav(cx))
             .when(!home_hidden, |d| d.child(Self::rail_home(home_open, cx)))
+            .child(rail_button("rail-recent", icon(Icon::Clock, self.recent_open()), &t!("recent.title"), self.recent_open())
+                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                    if this.recent_open() { this.close_recent(window, cx); }
+                    else { this.open_recent(event.modifiers().control, window, cx); }
+                })))
             // Places and tabs each scroll on their own when the window is short, like the full
             // sidebar.
             .child(super::sidebar::scrolling(
@@ -694,11 +699,15 @@ impl Workspace {
                     "rail-back",
                     Icon::ArrowLeft,
                     self.nav_tip(true, cx),
-                    can_back,
+                    can_back || self.recent_open(),
                 )
-                .on_click(move |_, window, cx| {
-                    view.update(cx, |e, cx| e.go_back(&GoBack, window, cx));
-                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    if this.recent_open() {
+                        this.close_recent(window, cx);
+                    } else {
+                        view.update(cx, |e, cx| e.go_back(&GoBack, window, cx));
+                    }
+                }))
                 .on_mouse_down(MouseButton::Right, Self::history_menu_listener(true, cx)),
             )
             .child(
@@ -908,6 +917,7 @@ impl Workspace {
             .shadow(theme::elev_float())
             .child(self.render_brand_row(cx))
             .children(self.render_home_button(cx))
+            .child(self.render_recent_button(cx))
             .child(self.render_sidebar(cx))
             .child(self.render_sidebar_footer(cx))
     }

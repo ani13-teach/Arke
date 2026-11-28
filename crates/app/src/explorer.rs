@@ -460,6 +460,8 @@ pub(crate) enum ExplorerEvent {
     LockedNav {
         path: PathBuf,
         select: Vec<Arc<str>>,
+        /// This came from address input: file arrivals must not launch an application.
+        reveal_file: bool,
     },
     /// "New folder in…" / "New file in…" on a subfolder of a pinned tab: `dir` opens in a new
     /// tab (or the one already on it), and the item is made there.
@@ -595,6 +597,8 @@ struct PendingNav {
     from_home: Option<bool>,
     /// Arriving starts the history over (the drive the folder was on is gone).
     fresh: bool,
+    /// Address-bar file paths reveal the file without launching its associated app.
+    reveal_file: bool,
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -1108,10 +1112,6 @@ pub(crate) fn spawn_thread(name: &str, f: impl FnOnce() + Send + 'static) {
 /// Most folders the back and forward buttons' menu lists.
 pub(crate) const HISTORY_MENU_MAX: usize = 15;
 
-/// How long a pinned tab waits to learn whether a path typed in it is a file before opening it
-/// in a new tab anyway.
-const LOCKED_PROBE_WAIT: Duration = Duration::from_millis(500);
-
 impl Explorer {
     #[allow(
         clippy::too_many_lines,
@@ -1491,7 +1491,11 @@ impl Explorer {
         let path = arke_core::remote::canonical(path);
         // A pinned tab keeps its folder (QTTabBar's locked tabs): somewhere else opens beside it.
         if kind != NavKind::Refresh && self.locked_elsewhere(&path) {
-            cx.emit(ExplorerEvent::LockedNav { path, select });
+            cx.emit(ExplorerEvent::LockedNav {
+                path,
+                select,
+                reveal_file: false,
+            });
             return;
         }
         self.go_to(path, kind, select, cx);
@@ -1512,29 +1516,31 @@ impl Explorer {
     }
 
     /// A path typed in a pinned tab's path bar opens beside it. A file isn't a folder to open a
-    /// tab on: it opens, and its folder shows it selected, in this tab when that is the pinned
-    /// folder. Whether it is a file is asked off the UI thread; a slow answer (a sleeping server)
-    /// leaves it to the new tab, which handles files itself.
+    /// tab on: its folder shows it selected, in this tab when that is the pinned folder. The
+    /// background probe may wait for a sleeping server; a later navigation discards its answer.
     fn locked_nav(&mut self, path: PathBuf, select: Vec<Arc<str>>, cx: &mut Context<Self>) {
         let path = arke_core::remote::canonical(path);
+        let token = self.retry_token;
         if arke_core::remote::is_remote(&path) || path.file_name().is_none() {
-            cx.emit(ExplorerEvent::LockedNav { path, select });
+            cx.emit(ExplorerEvent::LockedNav {
+                path,
+                select,
+                reveal_file: true,
+            });
             return;
         }
         let fs = Arc::clone(&self.services.fs);
         let probe = path.clone();
         let (tx, rx) = flume::bounded(1);
         spawn_thread("locked-nav-probe", move || {
-            let (stat_tx, stat_rx) = flume::bounded(1);
-            spawn_thread("locked-nav-stat", move || {
-                let _ = stat_tx.send(fs.stat(&probe).is_ok_and(|e| !e.is_dir_like()));
-            });
-            let _ = tx.send(stat_rx.recv_timeout(LOCKED_PROBE_WAIT).unwrap_or(false));
+            let _ = tx.send(fs.stat(&probe).is_ok_and(|entry| !entry.is_dir_like()));
         });
         cx.spawn(async move |this, cx| {
             let is_file = rx.recv_async().await.unwrap_or(false);
             let _ = this.update(cx, |this, cx| {
-                this.finish_locked_nav(path, select, is_file, cx);
+                if this.retry_token == token {
+                    this.finish_locked_nav(path, select, is_file, cx);
+                }
             });
         })
         .detach();
@@ -1551,11 +1557,14 @@ impl Explorer {
             .then(|| Some((arke_core::path::parent(&path)?, path.file_name()?)))
             .flatten();
         let Some((parent, name)) = file else {
-            cx.emit(ExplorerEvent::LockedNav { path, select });
+            cx.emit(ExplorerEvent::LockedNav {
+                path,
+                select,
+                reveal_file: true,
+            });
             return;
         };
         let name: Arc<str> = name.to_string_lossy().into();
-        self.open_file(path.clone(), cx);
         if self
             .display_path()
             .is_some_and(|here| same_folder(here, &parent))
@@ -1565,6 +1574,7 @@ impl Explorer {
             cx.emit(ExplorerEvent::LockedNav {
                 path: parent,
                 select: vec![name],
+                reveal_file: true,
             });
         }
     }
@@ -1631,6 +1641,7 @@ impl Explorer {
             folder_view,
             from_home: None,
             fresh: false,
+            reveal_file: false,
         });
         self.typeahead.reset();
         self.loading_task = Some(cx.spawn(async move |this, cx| {
@@ -2432,12 +2443,12 @@ impl Explorer {
         cx.notify();
     }
 
-    /// The location opened was a file (a full path typed or pasted in the path bar, a command line
-    /// argument...): open it with its default app and show its folder with it selected, like
-    /// Explorer.
+    /// A file arrival selects its containing folder. Address input only reveals it; other
+    /// entry points, such as command-line arguments, still launch its default application.
     fn arrived_at_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let pending = self.pending.take();
         let kind = pending.as_ref().map_or(NavKind::New, |p| p.kind);
+        let reveal_only = pending.as_ref().is_some_and(|pending| pending.reveal_file);
         if let Some(pending) = pending {
             self.folder_view_on_fail(pending.folder_view, cx);
         }
@@ -2447,7 +2458,9 @@ impl Explorer {
         let kind = if kind == NavKind::Refresh {
             NavKind::New
         } else {
-            self.open_file(path.clone(), cx);
+            if !reveal_only {
+                self.open_file(path.clone(), cx);
+            }
             kind
         };
         match (arke_core::path::parent(&path), path.file_name()) {
@@ -3330,7 +3343,7 @@ impl Explorer {
     /// Height taken outside the list: top bar, context bar, column header, bottom margin and list
     /// padding.
     fn list_chrome() -> Pixels {
-        theme::h_bar() + theme::h_ctx() + theme::h_header() + theme::paper_gap() + theme::s_8()
+        theme::h_bar() + theme::h_ctx() * 2. + theme::h_header() + theme::paper_gap() + theme::s_8()
     }
 
     fn on_path_event(
@@ -4088,13 +4101,19 @@ impl Explorer {
     }
 
     fn confirm_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.retry_token = self.retry_token.wrapping_add(1);
         // An autocomplete item was picked with the arrow keys: go there.
         if let Some(target) = self.chosen_suggestion() {
             self.stop_edit_path(window, cx);
             self.navigate(target, NavKind::New, cx);
             return;
         }
-        let text = self.path_input.read(cx).text().to_owned();
+        let text = self.path_input.read(cx).committed_text();
+        if arke_core::path::unquote(&text).is_empty() {
+            self.error = Some(t!("path.invalid").into_owned());
+            cx.notify();
+            return;
+        }
         self.stop_edit_path(window, cx);
         // Not a path (cmd, powershell, wt, `code .`, ...): run it in the current folder, like
         // Explorer.
@@ -4107,17 +4126,33 @@ impl Explorer {
             .display_path()
             .map_or_else(|| PathBuf::from("C:\\"), Path::to_path_buf);
         if let Some(target) = arke_core::path::resolve_input(&base, &expanded) {
-            // Typed in a pinned tab: it may be a file, which shouldn't get a tab of its own.
-            if self.locked_elsewhere(&target) {
-                self.locked_nav(target, Vec::new(), cx);
-            } else {
-                self.navigate(target, NavKind::New, cx);
-            }
+            self.navigate_from_address(target, cx);
+        } else {
+            self.error = Some(t!("path.invalid").into_owned());
+            cx.notify();
+        }
+    }
+
+    /// Keeps the navigation service and its errors, cancellation and UNC handling; only a file
+    /// arrival changes behavior. No filesystem call is made on the UI thread.
+    fn navigate_from_address(&mut self, target: PathBuf, cx: &mut Context<Self>) {
+        if self.locked_elsewhere(&target) {
+            self.locked_nav(target, Vec::new(), cx);
+        } else {
+            self.navigate(target, NavKind::New, cx);
+            self.reveal_file_on_arrival();
+        }
+    }
+
+    /// Carries address input across a pinned tab opening another tab.
+    pub(crate) const fn reveal_file_on_arrival(&mut self) {
+        if let Some(pending) = &mut self.pending {
+            pending.reveal_file = true;
         }
     }
 
     /// The path bar holds a command rather than a path: the first word doesn't look like a path (no
-    /// `\`, `/`, `:`, `%`, `~`, no leading `.`) and no subfolder here has that name.
+    /// `\`, `/`, `:`, `%`, `~`, no leading `.`) and no file or subfolder here has that name.
     fn command_in_path_bar(&self, text: &str) -> Option<String> {
         // A path pasted from "Copy as path" comes in quotes; it's still a path.
         let text = arke_core::path::unquote(text);
@@ -4128,12 +4163,13 @@ impl Explorer {
         if pathy {
             return None;
         }
-        let folder_named = self.model.as_ref().is_some_and(|m| {
-            m.entries
+        let entry_named = self.model.as_ref().is_some_and(|model| {
+            model
+                .entries
                 .iter()
-                .any(|e| e.is_dir_like() && e.name.eq_ignore_ascii_case(text))
+                .any(|entry| entry.name.eq_ignore_ascii_case(text))
         });
-        (!folder_named).then(|| text.to_string())
+        (!entry_named).then(|| text.to_string())
     }
 
     fn run_in_current_folder(&mut self, command: String, cx: &mut Context<Self>) {

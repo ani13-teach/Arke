@@ -217,6 +217,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.recent_open() {
+            self.run_recent_event(event, window, cx);
+            return;
+        }
         // Middle or Ctrl+click: a new tab, in the background (Home stays) or in front.
         if let HomeEvent::OpenInNewTab { path, activate } = event {
             let at = self.active + 1;

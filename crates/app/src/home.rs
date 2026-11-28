@@ -35,6 +35,9 @@ use crate::shell::{Place, PlaceKind, Shell};
 use crate::text_input::TextInput;
 use crate::theme::{self, UiFont as _};
 
+#[path = "home_recent.rs"]
+pub(crate) mod recent;
+
 actions!(
     home,
     [
@@ -53,7 +56,11 @@ actions!(
         /// Enter: opens the card.
         HomeOpen,
         /// Shift+F10 or the Menu key: the card's menu.
-        HomeMenu
+        HomeMenu,
+        /// Focus the dedicated recent page's search field.
+        RecentSearch,
+        /// Reload Windows' recent files.
+        RecentRefresh
     ]
 );
 
@@ -73,6 +80,20 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", HomeOpen, ctx),
         KeyBinding::new("shift-f10", HomeMenu, ctx),
         KeyBinding::new("menu", HomeMenu, ctx),
+    ]);
+    let recent = Some("RecentPage");
+    cx.bind_keys([
+        KeyBinding::new("left", HomeLeft, recent),
+        KeyBinding::new("right", HomeRight, recent),
+        KeyBinding::new("up", HomeUp, recent),
+        KeyBinding::new("down", HomeDown, recent),
+        KeyBinding::new("home", HomeFirst, recent),
+        KeyBinding::new("end", HomeLast, recent),
+        KeyBinding::new("enter", HomeOpen, recent),
+        KeyBinding::new("shift-f10", HomeMenu, recent),
+        KeyBinding::new("menu", HomeMenu, recent),
+        KeyBinding::new("ctrl-f", RecentSearch, recent),
+        KeyBinding::new("f5", RecentRefresh, recent),
     ]);
 }
 
@@ -444,6 +465,8 @@ pub(crate) struct HomePage {
     recent: Option<Vec<RecentFile>>,
     /// File Explorer's "Show recently used files" is on; off hides the recent section.
     show_recent: bool,
+    recent_ui: Option<recent::RecentUi>,
+    recent_serial: u64,
     places: Vec<Place>,
     /// The sidebar's favorites, in its order with its names (edited there, not here).
     favorites: Vec<Favorite>,
@@ -583,10 +606,27 @@ impl HomePage {
         shares: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_as(shell, places, favorites, shares, false, cx)
+    }
+
+    pub(crate) fn new_recent(shell: Arc<dyn Shell>, cx: &mut Context<Self>) -> Self {
+        Self::new_as(shell, Vec::new(), Vec::new(), Vec::new(), true, cx)
+    }
+
+    fn new_as(
+        shell: Arc<dyn Shell>,
+        places: Vec<Place>,
+        favorites: Vec<Favorite>,
+        shares: Vec<PathBuf>,
+        recent_only: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
             shell,
             recent: None,
             show_recent: true,
+            recent_ui: recent_only.then(|| recent::RecentUi::new(cx)),
+            recent_serial: 0,
             places,
             favorites,
             shares,
@@ -612,13 +652,20 @@ impl HomePage {
 
     /// Reload recent files (when the home page opens or Arke regains focus).
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
+        self.recent_serial = self.recent_serial.wrapping_add(1);
+        let serial = self.recent_serial;
+        let limit = if self.recent_ui.is_some() {
+            recent::RECENT_LIMIT
+        } else {
+            RECENT_MAX
+        };
         let shell = Arc::clone(&self.shell);
         let (tx, rx) = flume::bounded::<(bool, Vec<RecentFile>)>(1);
         spawn_thread("home-recent", move || {
             // Off in Windows: the list isn't even read.
             let enabled = shell.recent_files_enabled();
             let files = if enabled {
-                shell.recent_files(RECENT_MAX)
+                shell.recent_files(limit)
             } else {
                 Vec::new()
             };
@@ -626,12 +673,24 @@ impl HomePage {
         });
         cx.spawn(async move |this, cx| {
             if let Ok((enabled, mut recent)) = rx.recv_async().await {
-                recent.truncate(RECENT_MAX);
-                let _ = this.update(cx, |this, cx| {
-                    this.show_recent = enabled;
-                    this.recent = Some(recent);
-                    cx.notify();
-                });
+                recent.sort_by_key(|file| std::cmp::Reverse(file.used));
+                let mut seen = std::collections::HashSet::new();
+                recent.retain(|file| seen.insert(file.path.to_string_lossy().to_lowercase()));
+                recent.truncate(limit);
+                let _ =
+                    this.update(cx, |this, cx| {
+                        if this.recent_serial != serial {
+                            return;
+                        }
+                        if this.selected_recent.as_ref().is_some_and(|selected| {
+                            !recent.iter().any(|file| file.path == *selected)
+                        }) {
+                            this.selected_recent = None;
+                        }
+                        this.show_recent = enabled;
+                        this.recent = Some(recent);
+                        cx.notify();
+                    });
             }
         })
         .detach();
@@ -703,14 +762,33 @@ impl HomePage {
             .map(|r| r.iter().map(|f| f.path.clone()).collect())
     }
 
-    fn open_file(&self, path: PathBuf, cx: &mut App) {
-        crate::search_history::SearchHistory::record(&path, false, cx);
+    fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let shell = Arc::clone(&self.shell);
+        let (tx, rx) = flume::bounded(1);
+        let target = path.clone();
         spawn_thread("home-open", move || {
-            if let Err(err) = shell.open(&path, None) {
-                log::info!("home cannot open {}: {err}", path.display());
-            }
+            let _ = tx.send(shell.open(&target, None).map_err(|err| err.to_string()));
         });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.recv_async().await {
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => crate::search_history::SearchHistory::record(&path, false, cx),
+                        Err(error) => {
+                            if let Some(ui) = &mut this.recent_ui {
+                                ui.notice = Some(
+                                    t!("error.open_failed", name = path.display(), error = error)
+                                        .into_owned(),
+                                );
+                            }
+                            log::info!("home cannot open {}: {error}", path.display());
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Section heading, the same for every section.
@@ -1523,6 +1601,9 @@ impl Render for HomePage {
             self.reveal.set(true);
         }
         self.spots.borrow_mut().clear();
+        if self.recent_ui.is_some() {
+            return self.render_recent_page(window, cx);
+        }
         let quick: Vec<AnyElement> = self
             .favorites
             .iter()
@@ -1738,7 +1819,7 @@ impl Render for HomePage {
                 window.request_animation_frame();
             }
         }
-        page
+        page.into_any_element()
     }
 }
 

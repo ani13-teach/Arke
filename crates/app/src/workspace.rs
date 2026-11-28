@@ -47,6 +47,8 @@ pub(crate) mod pindrop;
 mod place_rename;
 #[path = "workspace_rail.rs"]
 mod rail;
+#[path = "workspace_recent.rs"]
+mod recent_page;
 #[path = "workspace_recycle.rs"]
 mod recycle_page;
 #[path = "workspace_report.rs"]
@@ -176,6 +178,14 @@ pub(crate) fn bind_keys(cx: &mut App) {
             KeyBinding::new("ctrl-k", crate::explorer::FocusComputerSearch, page),
         ]);
     }
+    let recent = Some("RecentPage");
+    cx.bind_keys([
+        KeyBinding::new("alt-left", crate::explorer::GoBack, recent),
+        KeyBinding::new("alt-right", crate::explorer::GoForward, recent),
+        KeyBinding::new("alt-up", crate::explorer::GoUp, recent),
+        KeyBinding::new("ctrl-l", crate::explorer::FocusPathBar, recent),
+        KeyBinding::new("alt-d", crate::explorer::FocusPathBar, recent),
+    ]);
 }
 
 struct Pane {
@@ -422,6 +432,7 @@ pub(crate) struct Workspace {
     /// Open Recycle Bin page.
     recycle_page: Option<recycle_page::RecyclePage>,
     home_page: Option<home_page::HomeView>,
+    recent_page: Option<recent_page::RecentView>,
     whats_new: Option<whats_new_page::WhatsNewView>,
     /// The tab a page tab is being opened from, until the page takes it as its opener.
     page_opener: Option<gpui::EntityId>,
@@ -800,6 +811,7 @@ impl Workspace {
             this.sync_look(window, cx);
             this.recycle_refresh(cx);
             this.home_refresh(cx);
+            this.recent_refresh(cx);
             // A folder pinned to Quick Access in File Explorer shows up in the favorites (#45).
             let places = this.active_view().read(cx).places.clone();
             crate::quick_access::refresh(&this.services.shell, places, cx);
@@ -862,6 +874,7 @@ impl Workspace {
             settings_panel: None,
             recycle_page: None,
             home_page: None,
+            recent_page: None,
             whats_new: None,
             page_opener: None,
             startup: if start_default {
@@ -1383,6 +1396,28 @@ impl Workspace {
         self.open_sidebar_menu(position, items, cx);
     }
 
+    /// A pinned pane requests navigation in a neighboring tab, retaining address-only reveal.
+    fn open_locked_target(
+        &mut self,
+        path: &Path,
+        select: &[Arc<str>],
+        reveal_file: bool,
+        at: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_folder_tab(path.to_path_buf(), at, true, window, cx);
+        if reveal_file {
+            self.active_view()
+                .update(cx, |view, _| view.reveal_file_on_arrival());
+        }
+        if !select.is_empty() {
+            self.active_view().update(cx, |view, cx| {
+                view.select_in_folder(path, select.to_vec(), cx)
+            });
+        }
+    }
+
     fn on_explorer_event(
         &mut self,
         source: &Entity<Explorer>,
@@ -1397,12 +1432,12 @@ impl Workspace {
             ExplorerEvent::OpenInNewTab { path, activate } => {
                 self.open_folder_tab(path.clone(), tab_ix + 1, *activate, window, cx);
             }
-            ExplorerEvent::LockedNav { path, select } => {
-                self.open_folder_tab(path.clone(), tab_ix + 1, true, window, cx);
-                if !select.is_empty() {
-                    self.active_view()
-                        .update(cx, |e, cx| e.select_in_folder(path, select.clone(), cx));
-                }
+            ExplorerEvent::LockedNav {
+                path,
+                select,
+                reveal_file,
+            } => {
+                self.open_locked_target(path, select, *reveal_file, tab_ix + 1, window, cx);
             }
             ExplorerEvent::LockedNewItem { dir, kind } => {
                 self.open_folder_tab(dir.clone(), tab_ix + 1, true, window, cx);
@@ -3151,6 +3186,7 @@ impl Render for Workspace {
         self.settings_follow_navigation(cx);
         self.recycle_follow_navigation(cx);
         self.home_follow_navigation(cx);
+        self.recent_follow_navigation(cx);
         self.whats_new_follow_navigation(cx);
         Self::whats_new_on_startup(window, cx);
         self.save_session_if_changed(window, cx);
@@ -3191,7 +3227,9 @@ impl Render for Workspace {
                     None => match self.render_home_page(window, cx) {
                         Some(page) => page,
                         None => {
-                            if let Some(page) = self.render_whats_new_page(window, cx) {
+                            if let Some(page) = self.render_recent_page(window, cx) {
+                                page
+                            } else if let Some(page) = self.render_whats_new_page(window, cx) {
                                 page
                             } else {
                                 self.hand_start_clock(start_clock, cx);
@@ -3449,6 +3487,7 @@ impl Workspace {
             .flex_col()
             .child(self.render_brand_row(cx))
             .children(self.render_home_button(cx))
+            .child(self.render_recent_button(cx))
             .child(self.render_sidebar(cx))
             .child(self.render_sidebar_footer(cx));
         self.sidebar_ui.expand_cue.slide(
@@ -3487,6 +3526,7 @@ impl Workspace {
             .child(if self.settings_open()
                 || self.recycle_open()
                 || self.home_open()
+                || self.recent_open()
                 || self.whats_new_open()
             {
                 // With Settings or Recycle Bin open, back returns to the previous folder.
@@ -3496,6 +3536,7 @@ impl Workspace {
                     true,
                     t!("nav.back"),
                     cx.listener(|this, _: &ClickEvent, window, cx| {
+                        if this.recent_open() { this.close_recent(window, cx); return; }
                         this.close_settings(&settings_panel::CloseSettings, window, cx);
                         this.close_recycle(window, cx);
                         this.close_home(window, cx);

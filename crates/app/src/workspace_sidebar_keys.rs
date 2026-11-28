@@ -75,7 +75,14 @@ pub(crate) fn bind_keys(cx: &mut gpui::App) {
     // settings pages. The path bar and the search box use Tab themselves (completing a path,
     // entering the search panel) and hand it on when they have nothing to do with it, so only
     // Shift+Tab is bound there.
-    for context in ["FileList", "Sidebar", "HomePage", "RecycleBin", "Toolbar"] {
+    for context in [
+        "FileList",
+        "Sidebar",
+        "HomePage",
+        "RecentPage",
+        "RecycleBin",
+        "Toolbar",
+    ] {
         cx.bind_keys([
             gpui::KeyBinding::new("tab", FocusNextStop, Some(context)),
             gpui::KeyBinding::new("shift-tab", FocusPrevStop, Some(context)),
@@ -275,6 +282,9 @@ impl Workspace {
 
     /// The part of the window the keyboard is in.
     fn region(&self, window: &Window, cx: &gpui::App) -> Region {
+        if self.recent_search_held(window, cx) {
+            return Region::Search;
+        }
         if self.sidebar_focus.is_focused(window) {
             return Region::Sidebar;
         }
@@ -332,6 +342,9 @@ impl Workspace {
     /// The stop the keyboard is on, or `None` when it is somewhere that keeps Tab: a menu, a
     /// dialog, a rename box, a page, Quick Look.
     fn stop(&self, window: &Window, cx: &gpui::App) -> Option<Stop> {
+        if self.recent_search_held(window, cx) {
+            return Some(Stop::Search);
+        }
         if self.sidebar_focus.is_focused(window) {
             return Some(Stop::Sidebar);
         }
@@ -346,8 +359,9 @@ impl Workspace {
             None => {}
         }
         if let Some(page) = self.page_focus(cx) {
-            return ((self.home_open() || self.recycle_open()) && page.is_focused(window))
-                .then_some(Stop::List(0));
+            return ((self.home_open() || self.recent_open() || self.recycle_open())
+                && page.is_focused(window))
+            .then_some(Stop::List(0));
         }
         self.tabs[self.active]
             .panes
@@ -375,6 +389,8 @@ impl Workspace {
         // aren't drawn, so the keyboard can't be left on them.
         if !page {
             ring.extend([Stop::PathBar, Stop::Toolbar, Stop::Search]);
+        } else if self.recent_open() {
+            ring.push(Stop::Search);
         }
         ring
     }
@@ -449,6 +465,10 @@ impl Workspace {
     }
 
     fn step_region(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recent_open() {
+            self.step_stop(forward, window, cx);
+            return;
+        }
         let order = Region::ORDER;
         let now = self.region(window, cx);
         let at = order.iter().position(|r| *r == now).unwrap_or(0);
@@ -493,6 +513,7 @@ impl Workspace {
                 e.focus_path_bar(&crate::explorer::FocusPathBar, window, cx);
             }),
             Region::Toolbar => view.update(cx, |e, cx| e.focus_toolbar(window, cx)),
+            Region::Search if self.recent_open() => self.recent_focus_search(window, cx),
             Region::Search => view.update(cx, |e, cx| {
                 e.focus_filter(&crate::explorer::FocusFilter, window, cx);
             }),

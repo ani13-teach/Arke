@@ -78,6 +78,8 @@ impl Workspace {
     fn take_shown_page(&mut self) -> Option<Owner> {
         if self.home_open() {
             self.home_page.take().map(|p| p.owner)
+        } else if self.recent_open() {
+            self.recent_page.take().map(|p| p.owner)
         } else if self.settings_open() {
             self.settings_panel.take().map(|p| p.owner)
         } else if self.recycle_open() {
@@ -91,7 +93,11 @@ impl Workspace {
 
     /// Whether a page covers the active tab.
     pub(super) fn page_shown(&self) -> bool {
-        self.home_open() || self.settings_open() || self.recycle_open() || self.whats_new_open()
+        self.home_open()
+            || self.recent_open()
+            || self.settings_open()
+            || self.recycle_open()
+            || self.whats_new_open()
     }
 
     /// Whether the page is visible, i.e. the active tab owns it.
@@ -112,6 +118,7 @@ impl Workspace {
     pub(super) fn keep_pages_over(&mut self, view: EntityId, path: &std::path::Path) -> bool {
         let owners = [
             self.home_page.as_mut().map(|p| &mut p.owner),
+            self.recent_page.as_mut().map(|p| &mut p.owner),
             self.settings_panel.as_mut().map(|p| &mut p.owner),
             self.recycle_page.as_mut().map(|p| &mut p.owner),
             self.whats_new.as_mut().map(|p| &mut p.owner),
@@ -146,6 +153,9 @@ impl Workspace {
         if self.home_open() {
             return self.home_focus(cx);
         }
+        if self.recent_open() {
+            return self.recent_focus(cx);
+        }
         if self.whats_new_open() {
             return self.whats_new_focus(cx);
         }
@@ -164,6 +174,9 @@ impl Workspace {
         if self.home_page.as_ref().is_some_and(|p| owns(&p.owner)) {
             return Some((rust_i18n::t!("home.title").into_owned(), Icon::KfHome));
         }
+        if self.recent_page.as_ref().is_some_and(|p| owns(&p.owner)) {
+            return Some((rust_i18n::t!("recent.title").into_owned(), Icon::Clock));
+        }
         if self.whats_new.as_ref().is_some_and(|p| owns(&p.owner)) {
             return Some((rust_i18n::t!("whats_new.title").into_owned(), Icon::Bolt));
         }
@@ -173,6 +186,13 @@ impl Workspace {
     /// One page per tab: closes whatever page this tab already has before opening another.
     pub(super) fn clear_pages_here(&mut self) {
         let here = self.active_view().entity_id();
+        if self
+            .recent_page
+            .as_ref()
+            .is_some_and(|page| page.owner.view == here)
+        {
+            self.recent_page = None;
+        }
         if self
             .settings_panel
             .as_ref()
@@ -261,12 +281,7 @@ impl Workspace {
         let view = self.active_view();
         let page = self
             .page_title(view.entity_id())
-            .filter(|_| {
-                self.home_open()
-                    || self.settings_open()
-                    || self.recycle_open()
-                    || self.whats_new_open()
-            })
+            .filter(|_| self.page_shown())
             .map(|(title, _)| title);
         if let Some(page) = page {
             return format!("{page} - Arke");
@@ -340,12 +355,7 @@ impl Workspace {
     /// Page shown in the active tab, if any.
     pub(crate) fn shown_page_for_test(&self) -> Option<String> {
         self.page_title(self.active_view().entity_id())
-            .filter(|_| {
-                self.home_open()
-                    || self.settings_open()
-                    || self.recycle_open()
-                    || self.whats_new_open()
-            })
+            .filter(|_| self.page_shown())
             .map(|(title, _)| title)
     }
 }

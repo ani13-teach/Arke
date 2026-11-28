@@ -11,6 +11,12 @@ pub fn resolve_input(current: &Path, input: &str) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
+    if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
+        return file_url_path(trimmed).map(|path| normalize(&path));
+    }
     if let Some(url) = crate::remote::RemoteUrl::parse_input(trimmed) {
         return Some(url.to_path());
     }
@@ -30,6 +36,36 @@ pub fn resolve_input(current: &Path, input: &str) -> Option<PathBuf> {
         current.join(p)
     };
     Some(normalize(&joined))
+}
+
+/// File URLs copied from a browser or another app: decode their path without treating a
+/// percent-encoded separator as part of the server name or accepting a nonlocal URL.
+fn file_url_path(input: &str) -> Option<PathBuf> {
+    let rest = input.get(5..)?;
+    if rest.contains(['?', '#']) {
+        return None;
+    }
+    let path = if let Some(rest) = rest.strip_prefix("//") {
+        let (host, path) = rest.split_once('/')?;
+        if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+            path.to_owned()
+        } else {
+            if host.contains([':', '@', '%', '\\']) {
+                return None;
+            }
+            format!("\\\\{host}\\{path}")
+        }
+    } else {
+        rest.strip_prefix('/')?.to_owned()
+    };
+    let decoded = percent_encoding::percent_decode_str(&path)
+        .decode_utf8()
+        .ok()?;
+    if decoded.is_empty() || decoded.contains('\0') {
+        return None;
+    }
+    let path = PathBuf::from(decoded.replace('/', "\\"));
+    path.is_absolute().then_some(path)
 }
 
 /// Removes `.` and resolves `..` without following symlinks.
@@ -434,6 +470,41 @@ mod tests {
 
     fn down(names: &[&str]) -> PathMove {
         PathMove::Down(names.iter().map(std::ffi::OsString::from).collect())
+    }
+
+    #[test]
+    fn file_urls_resolve_to_local_or_shared_paths() {
+        let base = Path::new(r"C:\work");
+        for (input, expected) in [
+            ("file:///C:/Program%20Files/Arke", r"C:\Program Files\Arke"),
+            ("FILE:///D:/docs/report.docx", r"D:\docs\report.docx"),
+            ("file://localhost/C:/work/../docs", r"C:\docs"),
+            (
+                "file://nas/team/project%20files",
+                r"\\nas\team\project files",
+            ),
+            ("file:/C:/work", r"C:\work"),
+            (
+                "file:///C:/%E6%96%87%E6%A1%A3/%23notes.txt",
+                r"C:\文档\#notes.txt",
+            ),
+        ] {
+            assert_eq!(
+                resolve_input(base, input),
+                Some(PathBuf::from(expected)),
+                "{input}"
+            );
+        }
+        for input in [
+            "file://",
+            "file:///",
+            "file://user@nas/team",
+            "file:///C:/docs#fragment",
+            "file:///C:/%00",
+            "file:///C:/%FF",
+        ] {
+            assert_eq!(resolve_input(base, input), None, "{input}");
+        }
     }
 
     #[test]

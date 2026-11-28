@@ -1,18 +1,5 @@
-//! The title row above the panes, and the first row of each pane.
-//!
-//! Title row: with tabs on top, back, forward and refresh on the left (with tabs on the side they
-//! sit in the sidebar's header, which lines up with this row); the search box in the middle; the
-//! progress ring and the window buttons on the right. It belongs to the window, not to a pane:
-//! the active pane draws it with its own search box, so each pane keeps its own query, switching
-//! panes swaps the query shown, and splitting the tab doesn't move anything.
-//! - The search box rests at about [`SEARCH_SHARE`] of the row, centered on it. Long text grows it
-//!   sideways into the row's empty space, never over the buttons.
-//! - While it has focus, the pane it searches is outlined.
-//! - Every empty part of the row (between controls, above and below them) drags the window; a
-//!   double click there maximizes it.
-//!
-//! Pane row (the first row of each pane's paper): Up, the path bar, a chip while the pane is
-//! filtered, the item count or the selection's actions, and the view buttons.
+//! Window title controls and the two rows of each pane: address/search, then file actions.
+//! Each pane keeps its own address and query. Empty title-bar space remains draggable.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -34,13 +21,13 @@ use crate::theme;
 use crate::workspace::TooltipBelowExt as _;
 
 /// Share of the title row the search box takes at rest.
-const SEARCH_SHARE: f32 = 0.45;
+const SEARCH_SHARE: f32 = 0.30;
 /// Narrowest and widest the search box rests at.
 fn search_rest_min() -> gpui::Pixels {
-    crate::theme::scaled_px(280.)
+    crate::theme::scaled_px(200.)
 }
 fn search_rest_max() -> gpui::Pixels {
-    crate::theme::scaled_px(600.)
+    crate::theme::scaled_px(400.)
 }
 /// A path bar narrower than this shows only "… › current folder" (no trailing ›, little blank
 /// end), so the current folder's name keeps some room. The selection's buttons fold into "⋯"
@@ -52,10 +39,6 @@ pub(super) fn path_compact_below() -> gpui::Pixels {
 /// actions give way first.
 fn path_min() -> gpui::Pixels {
     crate::theme::scaled_px(160.)
-}
-/// The same in a split pane, half as wide with more view buttons: still "… › current folder".
-fn path_min_split() -> gpui::Pixels {
-    crate::theme::scaled_px(64.)
 }
 /// Widest the filter chip gets (the query is cut off with "…"; its tooltip has all of it).
 fn filter_chip_max() -> gpui::Pixels {
@@ -73,6 +56,8 @@ pub(crate) struct TitleLayout {
 /// Title row state kept between frames.
 #[derive(Default)]
 pub(crate) struct TopRow {
+    /// Actual width of the address/search row, independently for each pane.
+    navigation_width: Rc<Cell<Pixels>>,
     /// What the search box did at the last render, and the width it was drawn at.
     last: Option<(SearchBox, Pixels)>,
     /// A width change in progress: the offset from the new width it started at, and when.
@@ -153,12 +138,14 @@ impl Explorer {
         &mut self,
         state: SearchBox,
         content: Pixels,
-        title: &TitleLayout,
+        available: Pixels,
         window: &Window,
     ) -> Pixels {
-        let row = title.row.get().size.width;
+        let row = available;
         let rest = (row * SEARCH_SHARE).clamp(search_rest_min(), search_rest_max());
-        let target = layout::search_width(title.middle.get().size.width, state, rest, content);
+        let room = (available - path_min() - theme::h_ctl() - theme::s_24() - theme::s_8() * 2.)
+            .max(theme::h_ctl());
+        let target = layout::search_width(room, state, rest, content);
         let now = Instant::now();
         if let Some((last, drawn)) = self.top_row.last
             && last != state
@@ -180,6 +167,7 @@ impl Explorer {
             }
             None => target,
         };
+        let width = width.min(room).max(theme::h_ctl());
         self.top_row.last = Some((state, width));
         width
     }
@@ -201,10 +189,14 @@ impl Explorer {
             + px(2.)
             + theme::icon()
             + theme::s_6() * 3.
-            + theme::s_6() * 2.
-            + theme::icon_sm()
-            + theme::s_4()
-            + text_width(&self.scope_chip_label(), theme::fs_12(), normal, window)
+            + if self.scope() == Scope::Here {
+                px(0.)
+            } else {
+                theme::s_6() * 2.
+                    + theme::icon_sm()
+                    + theme::s_4()
+                    + text_width(&self.scope_chip_label(), theme::fs_12(), normal, window)
+            }
             + theme::s_8();
         let short =
             width > px(0.) && chrome + text_width(&full, theme::fs_14(), normal, window) > width;
@@ -234,18 +226,6 @@ impl Explorer {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let state = self.search_box_state(window, cx);
-        let content = self.search_content_width(window, cx);
-        let width = self.search_box_width(state, content, title, window);
-        self.sync_search_placeholder(width, window, cx);
-        // Centered on the row, kept between the buttons on either side.
-        let row = title.row.get();
-        let middle = title.middle.get();
-        let lead = (row.size.width > px(0.) && middle.size.width > px(0.)).then(|| {
-            let centered = row.left() + (row.size.width - width) / 2.;
-            let last = (middle.right() - width).max(middle.left());
-            centered.clamp(middle.left(), last) - middle.left()
-        });
         let mut controls: Vec<AnyElement> = Vec::new();
         controls.push(
             div()
@@ -257,11 +237,13 @@ impl Explorer {
                 .h_full()
                 .items_center()
                 .child(measure(&title.middle))
-                .child(match lead {
-                    Some(lead) => Self::title_drag("search-lead", cx).w(lead),
-                    None => Self::title_drag("search-lead", cx).flex_1(),
-                })
-                .child(self.render_search(state, width, window, cx))
+                .child(Self::title_drag("search-lead", cx).flex_1())
+                .child(
+                    div()
+                        .text_size(theme::fs_12())
+                        .text_color(theme::text_muted())
+                        .child(self.tab_title()),
+                )
                 .child(Self::title_drag("search-trail", cx).flex_1())
                 .into_any_element(),
         );
@@ -372,6 +354,10 @@ impl Explorer {
 
     /// The pane's first row: Up, the path bar, the filter chip, the item count or the selection's
     /// actions, and the view buttons.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Address/search row and command row share toolbar registration"
+    )]
     pub(super) fn render_pane_row(
         &mut self,
         window: &Window,
@@ -400,6 +386,52 @@ impl Explorer {
         )
         .into_any_element();
         let chip = self.render_filter_chip(cx);
+        let measured = Rc::clone(&self.top_row.navigation_width);
+        let available = if measured.get() > px(0.) {
+            measured.get()
+        } else {
+            (window.viewport_size().width - theme::sidebar_width()) * self.pane.share
+        };
+        let state = self.search_box_state(window, cx);
+        let content = self.search_content_width(window, cx);
+        let width = self.search_box_width(state, content, available, window);
+        self.sync_search_placeholder(width, window, cx);
+        let search = self.render_search(state, width, window, cx);
+        let navigation = div()
+            .id("navigation-row")
+            .debug_selector(|| "navigation-row".to_owned())
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme::s_8())
+            .h(theme::h_ctx())
+            .px(theme::s_12())
+            .border_b_1()
+            .border_color(theme::line())
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        if measured.replace(bounds.size.width) != bounds.size.width {
+                            window.refresh();
+                        }
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(up)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(path),
+            )
+            .child(search);
         let info = if !self.search_mode && !self.selection.is_empty() {
             self.render_selection_actions(self.compact_bar(), window, cx)
         } else {
@@ -410,7 +442,7 @@ impl Explorer {
             window.request_animation_frame();
         }
         let this = cx.entity().downgrade();
-        div()
+        let actions = div()
             .id("pane-row")
             .debug_selector(|| "pane-row".to_owned())
             .a11y(gpui::Role::Toolbar, t!("a11y.toolbar"))
@@ -430,23 +462,17 @@ impl Explorer {
             .h(theme::h_ctx())
             .pl(theme::s_8())
             .pr(theme::s_12())
-            .child(up)
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w(if self.pane.split {
-                        path_min_split()
-                    } else {
-                        path_min()
-                    })
-                    .h_full()
-                    .child(path),
-            )
             .children(chip)
             .child(info)
+            .child(div().flex_1().min_w_0())
             .child(super::view::vertical_divider())
-            .child(view)
+            .child(view);
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .child(navigation)
+            .child(actions)
             .into_any_element()
     }
 
